@@ -114,6 +114,14 @@ shim probe, which needs elan and bubblewrap, and posts the `build` description "
 failure: a runner setup step failed; CI recovery retries once"; the run's warning names the step. A
 queue batch gets a terminal failure naming the step instead.
 
+One stop at the Lake cache download is not retried. When the newest published outputs were built
+under a different lakefile from the candidate's, the build would recompile everything, so PR CI
+does not start it and posts "build not run — the Lake cache predates a lakefile change on main;
+merge main or re-run once its outputs are published". A retry would meet the same cache, so the
+head waits for its author or for a manual re-run. The description is not a verdict on the head and
+leaves a `self-tested` label in place. The repository variable `TAUCETI_CACHE_CONFIG_MISMATCH=build`
+restores the from-scratch build.
+
 Each pass also reports stuck heads: open, non-draft, non-`self-tested` heads that, three hours after
 their last push, have no `build` status and no live pr-build, or whose build and its one retry were
 both interrupted, and that carry none of the final-state labels (`awaiting-author`,

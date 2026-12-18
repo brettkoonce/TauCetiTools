@@ -1728,6 +1728,20 @@ jobs:
           # walk alone misses main's published outputs; only a miss here falls back to the walk.
           # Source candidates keep their existing walk.
           LAKE_CACHE_BASE_REV: ${{ env.SOURCE_CANDIDATE != 'true' && steps.pr.outputs.base_sha || '' }}
+          # A lakefile change on main (new `leanOptions`, say) can change every module's input
+          # hash, and until the new revision's outputs are published the walk above returns an
+          # older revision's, which then match nothing. The build recompiles everything, on every
+          # pull request based there at once, and on a shared Fleet host that has not finished
+          # inside the job limit.
+          # An ordinary pull request that touches neither the lakefile nor the pins stops at the
+          # fetch instead (the report below says what to do). A batch never stops, since its
+          # build is what publishes the outputs, and neither does anything whose own diff is the
+          # change or whose pin state is unknown. TAUCETI_CACHE_CONFIG_MISMATCH=build switches
+          # the stop off.
+          LAKE_CACHE_CONFIG_MISMATCH: >-
+            ${{ env.IS_BATCH != 'true' && env.SOURCE_CANDIDATE != 'true' && env.PINS_KNOWN == '1'
+            && env.BUMP != '1' && env.HUMAN_LAKEFILE != '1'
+            && vars.TAUCETI_CACHE_CONFIG_MISMATCH != 'build' && 'fail' || 'build' }}
         run: bash gate/scripts/lake-cache-get.sh pr
 
       # A Bors/queue staging candidate is usually a tip the queue's repair worker built green on
@@ -2439,6 +2453,12 @@ jobs:
             state=failure; desc="build not run — see the scope check"
           elif [ "$SOURCE_FETCH_OUTCOME" = "failure" ]; then
             state=failure; desc="build not run — complete source fetch failed; re-run pr-build"
+          elif [ "$setup_failed" = "Lake cache fetch" ] && [ -n "${LAKE_CACHE_CONFIG_MISMATCH_REV:-}" ]; then
+            # lake-cache-get.sh stopped rather than start a from-scratch build: the newest published
+            # outputs predate a lakefile change. self_tested.py matches this description word for
+            # word; it is not a verdict on the head, and ci_recovery.py does not retry it, because a
+            # retry meets the same cache until main's outputs are published.
+            state=failure; desc="build not run — the Lake cache predates a lakefile change on main; merge main or re-run once its outputs are published"
           elif [ -n "$setup_failed" ] && [ "${IS_BATCH:-}" != "true" ]; then
             # ci_recovery.py and self_tested.py match this description word for word, like the thread
             # failure below. It precedes the identity check because elan and bwrap install before the

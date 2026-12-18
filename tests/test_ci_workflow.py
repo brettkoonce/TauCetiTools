@@ -775,6 +775,39 @@ class SetupFailureTests(unittest.TestCase):
         self.assertEqual(self.verdict(1, SHIM_EXPIRY_OUTCOME="failure"),
                          ("failure", "shim expiry probe failed \u2014 see failed checker step"))
 
+    # An ordinary PR whose only cache was built under another lakefile stops at the fetch.
+    REV = "0123456789abcdef0123456789abcdef01234567"
+    ORDINARY = {"env.IS_BATCH": "false", "env.SOURCE_CANDIDATE": "false", "env.PINS_KNOWN": "1"}
+
+    def cache_mismatch_mode(self, **context):
+        step = self.steps[self.index["root_cache"]]
+        expression = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", step["env"]["LAKE_CACHE_CONFIG_MISMATCH"], re.S)[1]
+        return evaluate(expression, {**self.ORDINARY, **context})
+
+    def test_only_an_ordinary_pr_stops_on_a_cache_built_under_another_lakefile(self):
+        self.assertEqual(self.cache_mismatch_mode(), "fail")
+        for context in ({"env.IS_BATCH": "true"}, {"env.SOURCE_CANDIDATE": "true"}, {"env.PINS_KNOWN": ""},
+                        {"env.BUMP": "1"}, {"env.HUMAN_LAKEFILE": "1"},
+                        {"vars.TAUCETI_CACHE_CONFIG_MISMATCH": "build"}):
+            with self.subTest(context=context):
+                self.assertEqual(self.cache_mismatch_mode(**context), "build")
+
+    def test_the_cache_stop_is_neither_a_verdict_nor_a_retried_failure(self):
+        from tauceti_tools.self_tested import (CACHE_CONFIG_DESCRIPTION, INFRASTRUCTURE_DESCRIPTIONS,
+                                               SETUP_DESCRIPTION, red_build)
+        state, desc = self.verdict(1, SETUP_FAILED="Lake cache fetch", LAKE_CACHE_CONFIG_MISMATCH_REV=self.REV)
+        self.assertEqual((state, desc), ("failure", CACHE_CONFIG_DESCRIPTION))
+        self.assertLessEqual(len(desc), 140)
+        self.assertFalse(desc.startswith(INFRASTRUCTURE_DESCRIPTIONS))
+        self.assertFalse(red_build(state, desc))
+        # Any other failure of the fetch step stays the infrastructure failure it was.
+        self.assertEqual(self.verdict(1, SETUP_FAILED="Lake cache fetch"), ("failure", SETUP_DESCRIPTION))
+
+    def test_a_candidate_rejected_before_the_cache_stop_keeps_its_verdict(self):
+        self.assertEqual(self.verdict(1, SETUP_FAILED="Lake cache fetch", LAKE_CACHE_CONFIG_MISMATCH_REV=self.REV,
+                                      SOURCE_REJECTED="1"),
+                         ("failure", "a pre-build source check failed; see the failed guard step"))
+
 
 if __name__ == "__main__":
     unittest.main()

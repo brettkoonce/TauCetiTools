@@ -36,6 +36,10 @@ HOSTED_TIMEOUT_DESCRIPTION = "infrastructure failure: the build ran past the hos
 SETUP_DESCRIPTION = "infrastructure failure: a runner setup step failed; CI recovery retries once"
 # Every infrastructure failure that is owed one retry and is not a verdict on the head.
 INFRASTRUCTURE_DESCRIPTIONS = (THREADS_DESCRIPTION, HOSTED_TIMEOUT_DESCRIPTION, SETUP_DESCRIPTION)
+# PR CI's `build` description for a build not started because the newest published Lake cache
+# outputs were built under a different lakefile (pr-build.yml, lake-cache-get.sh): not a verdict on
+# the head, and not retried, since a retry meets the same cache until main's outputs are published.
+CACHE_CONFIG_DESCRIPTION = "build not run \u2014 the Lake cache predates a lakefile change on main; merge main or re-run once its outputs are published"
 
 
 def context(number):
@@ -76,10 +80,11 @@ def red_build(state, description=""):
     skips PR CI, it does not overrule PR CI that ran and failed. A cut-off build, or one
     that failed only because the CI host ran out of threads, a hosted build ran past its time
     limit or a runner setup step failed, is infrastructure, not a verdict, and leaves the label
-    in place.
+    in place. So does a build not started for want of a Lake cache matching main's lakefile.
     """
     return (str(state or "").lower() in {"failure", "error"}
-            and not str(description or "").startswith((CUT_OFF_DESCRIPTION, *INFRASTRUCTURE_DESCRIPTIONS)))
+            and not str(description or "").startswith(
+                (CUT_OFF_DESCRIPTION, CACHE_CONFIG_DESCRIPTION, *INFRASTRUCTURE_DESCRIPTIONS)))
 
 
 def latest_status(rows, context=CONTEXT):

@@ -36,6 +36,18 @@
 # discard the partial cache before the build so its final behavior remains exactly the same as
 # when the cache is switched off. See https://github.com/leanprover/lean4/pull/14651 and
 # https://github.com/TauCetiProject/TauCeti/issues/2062.
+#
+# A CLEAN fetch can still be useless. Lake's input hashes cover the package configuration, so
+# outputs published for a revision whose lakefile differs from the checkout's can match no module
+# at all (a changed `leanOptions` does this), and the "incremental" build recompiles everything.
+# That happens when main's lakefile changes and the outputs of the new revision are not published
+# yet: the walk passes it and returns an older revision's. The script compares lakefile.toml and
+# lakefile.lean between the revision it fetched and the checkout, and warns when they differ.
+# With LAKE_CACHE_CONFIG_MISMATCH=fail it stops instead: it records the fetched revision as
+# LAKE_CACHE_CONFIG_MISMATCH_REV in $GITHUB_ENV and exits 1, for callers that would rather not
+# start a from-scratch build they can get incrementally later. The default, `build`, only warns.
+# When the comparison cannot be made (no Git checkout, the revision's tree is not at hand), the
+# script says so and carries on: unknown never stops a build.
 set -euo pipefail
 
 PROJECT_DIR="${1:?usage: lake-cache-get.sh <project-dir>}"
@@ -47,6 +59,11 @@ PUBLIC_REVISION_ENDPOINT="${PUBLIC_REVISION_ENDPOINT:-https://cache.taucetiproje
 LAKE_CACHE_MAX_REVS="${LAKE_CACHE_MAX_REVS:-100}"
 case "$LAKE_CACHE_MAX_REVS" in
   ''|*[!0-9]*) echo "::error::LAKE_CACHE_MAX_REVS must be a natural number"; exit 1 ;;
+esac
+CONFIG_MISMATCH="${LAKE_CACHE_CONFIG_MISMATCH:-build}"
+case "$CONFIG_MISMATCH" in
+  build|fail) ;;
+  *) echo "::error::LAKE_CACHE_CONFIG_MISMATCH must be 'build' or 'fail'"; exit 1 ;;
 esac
 
 # Define the read services in a Lake system config and select one with `--service`
@@ -169,21 +186,59 @@ case "$BASE_REV" in
   *) [ "${#BASE_REV}" = 40 ] || { echo "::warning::ignoring LAKE_CACHE_BASE_REV '$BASE_REV', which is not a full commit SHA"; BASE_REV=""; } ;;
 esac
 outcome=miss
+# The revision whose outputs were fetched, when known.
+FOUND_REV=""
 if [ -n "$BASE_REV" ]; then
   lookup base --rev="$BASE_REV"
   case "$outcome" in
-    clean) echo "Lake cache: fetched the outputs of base revision $BASE_REV" ;;
+    clean) FOUND_REV="$BASE_REV"; echo "Lake cache: fetched the outputs of base revision $BASE_REV" ;;
     miss) echo "Lake cache: no outputs for base revision $BASE_REV; walking up to $LAKE_CACHE_MAX_REVS revisions from HEAD" ;;
   esac
 fi
 if [ "$outcome" = miss ]; then
   lookup walk --max-revs="$LAKE_CACHE_MAX_REVS"
-  if [ "$outcome" = clean ]; then echo "Lake cache: fetched outputs found by walking up to $LAKE_CACHE_MAX_REVS revisions from HEAD"; fi
+  if [ "$outcome" = clean ]; then
+    echo "Lake cache: fetched outputs found by walking up to $LAKE_CACHE_MAX_REVS revisions from HEAD"
+    # Lake logs each revision it asks about, and a clean walk stops at the one it found.
+    FOUND_REV=$(sed -nE 's/^.*: downloading build outputs for revision ([0-9a-f]{40})$/\1/p' "$LOG" | tail -n 1)
+  fi
 fi
 clean=0
 if [ "$outcome" = clean ]; then clean=1; fi
 
+# config_changed REV: set $changed to the Lake configuration files that differ between REV and
+# the checkout, by blob, and return 0; return 1 when that cannot be established. Only the
+# lakefiles count. lean-toolchain needs no check, because the revision maps are keyed by
+# toolchain; lake-manifest.json is left out, because a dependency bump invalidates only the
+# modules downstream of what changed in the dependency.
+config_changed() {
+  local rev="$1" file want have
+  changed=""
+  git -C "$PROJECT_DIR" cat-file -e "$rev^{tree}" 2>/dev/null || return 1
+  for file in lakefile.toml lakefile.lean; do
+    want=$(git -C "$PROJECT_DIR" rev-parse --verify --quiet "$rev:./$file" 2>/dev/null) || want=""
+    have=""
+    if [ -e "$PROJECT_DIR/$file" ]; then
+      have=$(git -C "$PROJECT_DIR" hash-object -- "$file" 2>/dev/null) || return 1
+    fi
+    if [ "$want" != "$have" ]; then changed="${changed:+$changed, }$file"; fi
+  done
+  return 0
+}
+
 if [ "$clean" = 1 ]; then
+  if [ -z "$FOUND_REV" ]; then
+    echo 'Lake cache: the fetched revision is not known; its Lake configuration was not compared with the checkout'
+  elif ! config_changed "$FOUND_REV"; then
+    echo "Lake cache: could not read the Lake configuration of fetched revision $FOUND_REV; not compared with the checkout"
+  elif [ -n "$changed" ]; then
+    if [ "$CONFIG_MISMATCH" = fail ]; then
+      echo "::error::Lake cache: the newest published outputs are for revision $FOUND_REV, whose Lake configuration differs from the checkout ($changed). The build would recompile from scratch, so it is not started. Merge a main revision whose outputs are published, or re-run once they are."
+      echo "LAKE_CACHE_CONFIG_MISMATCH_REV=$FOUND_REV" >> "${GITHUB_ENV:-/dev/null}"
+      exit 1
+    fi
+    echo "::warning::Lake cache: the fetched outputs are for revision $FOUND_REV, whose Lake configuration differs from the checkout ($changed); expect the build to recompile from scratch"
+  fi
   echo 'Lake cache: verified artifacts available; incremental build enabled'
 fi
 
